@@ -14,8 +14,150 @@ app.use(express.json());
 // Serve static files from the current directory
 app.use(express.static(__dirname));
 
+// --- Persistence layer -----------------------------------------------------
+// On Catalyst, accounts and games are stored in Catalyst Data Store (permanent,
+// visible in the console). Locally we fall back to JSON files (dev convenience).
+
 const isCatalyst = !!process.env.X_ZOHO_CATALYST_LISTEN_PORT;
-const USERS_FILE = isCatalyst ? '/tmp/users.json' : path.join(__dirname, 'users.json');
+let catalystSDK = null;
+if (isCatalyst) {
+    try {
+        catalystSDK = require('zcatalyst-sdk-node');
+    } catch (e) {
+        console.error('zcatalyst-sdk-node not available:', e);
+    }
+}
+
+const USERS_FILE = path.join(__dirname, 'users.json');
+const GAMES_FILE = path.join(__dirname, 'games.json');
+
+const TABLE_USERS = 'Users';
+const TABLE_GAMES = 'Games';
+
+function esc(s) {
+    return String(s).replace(/'/g, "''");
+}
+
+function rowsFromZcql(res) {
+    if (Array.isArray(res)) return res;
+    const data = res && (res.data || res.rows);
+    if (Array.isArray(data)) return data;
+    if (data && Array.isArray(data.content)) return data.content;
+    if (res && Array.isArray(res.content)) return res.content;
+    return [];
+}
+
+function rowToUser(row) {
+    return {
+        username: row.USERNAME,
+        passwordHash: row.PASSWORD_HASH,
+        elo: Number(row.ELO || 1000),
+        ROWID: row.ROWID
+    };
+}
+
+function rowToGame(row) {
+    let moves = row.MOVES;
+    if (typeof moves === 'string') {
+        try { moves = JSON.parse(moves); } catch (e) { moves = []; }
+    }
+    if (!Array.isArray(moves)) moves = [];
+    return {
+        id: row.GAME_ID,
+        date: row.DATE,
+        white: row.WHITE,
+        black: row.BLACK,
+        whiteElo: Number(row.WHITE_ELO || 0),
+        blackElo: Number(row.BLACK_ELO || 0),
+        winner: row.WINNER,
+        moves
+    };
+}
+
+function getZcqlApp(req) {
+    if (!catalystSDK) return null;
+    try {
+        return catalystSDK.initialize(req, { scope: 'admin' });
+    } catch (e) {
+        console.error('Catalyst initialize failed:', e.message || e);
+        return null;
+    }
+}
+
+// Data Store: get one user by username
+async function dsGetUser(req, username) {
+    const zcqlApp = getZcqlApp(req);
+    if (!zcqlApp) return null;
+    const res = await zcqlApp
+        .zcql()
+        .executeZCQLQuery(`SELECT ROWID, USERNAME, PASSWORD_HASH, ELO FROM ${TABLE_USERS} WHERE UPPER(USERNAME)=UPPER('${esc(username)}')`);
+    return rowsFromZcql(res).map(rowToUser)[0] || null;
+}
+
+// Data Store: create a user (returns existing :null / created elo)
+async function dsCreateUser(req, username, passwordHash, elo) {
+    const zcqlApp = getZcqlApp(req);
+    if (!zcqlApp) return null;
+    const datastore = zcqlApp.datastore();
+    await datastore.table(TABLE_USERS).insertRow({
+        USERNAME: username,
+        PASSWORD_HASH: passwordHash,
+        ELO: elo
+    });
+    return elo;
+}
+
+// Data Store: update a user's ELO (row must contain ROWID)
+async function dsUpdateUserElo(req, username, newElo) {
+    const zcqlApp = getZcqlApp(req);
+    if (!zcqlApp) return false;
+    const user = await dsGetUser(req, username);
+    if (!user || !user.ROWID) return false;
+    await zcqlApp.datastore().table(TABLE_USERS).updateRow({
+        ROWID: user.ROWID,
+        ELO: newElo
+    });
+    return true;
+}
+
+// Data Store: list all users (for the admin endpoint)
+async function dsListUsers(req) {
+    const zcqlApp = getZcqlApp(req);
+    if (!zcqlApp) return null;
+    const res = await zcqlApp
+        .zcql()
+        .executeZCQLQuery(`SELECT ROWID, USERNAME, PASSWORD_HASH, ELO FROM ${TABLE_USERS}`);
+    return rowsFromZcql(res).map(rowToUser);
+}
+
+// Data Store: save a finished game
+async function dsSaveGame(req, game) {
+    const zcqlApp = getZcqlApp(req);
+    if (!zcqlApp) return false;
+    await zcqlApp.datastore().table(TABLE_GAMES).insertRow({
+        GAME_ID: game.id,
+        DATE: game.date,
+        WHITE: game.white,
+        BLACK: game.black,
+        WHITE_ELO: game.whiteElo,
+        BLACK_ELO: game.blackElo,
+        WINNER: game.winner,
+        MOVES: JSON.stringify(game.moves)
+    });
+    return true;
+}
+
+// Data Store: list games of a user
+async function dsGetGames(req, username) {
+    const zcqlApp = getZcqlApp(req);
+    if (!zcqlApp) return null;
+    const res = await zcqlApp
+        .zcql()
+        .executeZCQLQuery(`SELECT * FROM ${TABLE_GAMES} WHERE WHITE='${esc(username)}' OR BLACK='${esc(username)}'`);
+    return rowsFromZcql(res).map(rowToGame);
+}
+
+// --- Local (file) fallbacks, used when not running on Catalyst --------------
 
 function loadUsers() {
     try {
@@ -36,8 +178,6 @@ function saveUsers(users) {
         console.error("Error saving users:", e);
     }
 }
-
-const GAMES_FILE = isCatalyst ? '/tmp/games.json' : path.join(__dirname, 'games.json');
 
 function loadGames() {
     try {
@@ -63,11 +203,44 @@ function hashPassword(password) {
     return crypto.createHash('sha256').update(password).digest('hex');
 }
 
+// For socket.io events there is no HTTP req object; capture the handshake
+// headers so the Catalyst SDK can still initialize for those events.
+io.use((socket, next) => {
+    socket.zcHeaders = socket.request && socket.request.headers ? socket.request.headers : {};
+    next();
+});
+
+function getZcqlAppFromSocket(socket) {
+    if (!catalystSDK) return null;
+    try {
+        return catalystSDK.initialize({ headers: socket.zcHeaders }, { scope: 'admin' });
+    } catch (e) {
+        console.error('Catalyst initialize (socket) failed:', e.message || e);
+        return null;
+    }
+}
+
 // Auth endpoints
-app.post('/api/register', (req, res) => {
+app.post('/api/register', async (req, res) => {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ error: 'Username and password required' });
-    
+
+    if (isCatalyst && catalystSDK) {
+        // Data Store path (permanent)
+        try {
+            const existing = await dsGetUser(req, username);
+            if (existing) {
+                return res.status(400).json({ error: 'Username already exists' });
+            }
+            await dsCreateUser(req, username, hashPassword(password), 1000);
+            return res.json({ message: 'Registration successful', username, elo: 1000 });
+        } catch (e) {
+            console.error('Register error (DataStore):', e);
+            return res.status(500).json({ error: 'Database error while registering' });
+        }
+    }
+
+    // Local file path
     const users = loadUsers();
     if (users[username]) {
         return res.status(400).json({ error: 'Username already exists' });
@@ -82,13 +255,28 @@ app.post('/api/register', (req, res) => {
     res.json({ message: 'Registration successful', username, elo: 1000 });
 });
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', async (req, res) => {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ error: 'Username and password required' });
 
+    if (isCatalyst && catalystSDK) {
+        // Data Store path (permanent)
+        try {
+            const user = await dsGetUser(req, username);
+            if (!user || user.passwordHash !== hashPassword(password)) {
+                return res.status(401).json({ error: 'Invalid credentials' });
+            }
+            return res.json({ message: 'Login successful', username: user.username, elo: user.elo });
+        } catch (e) {
+            console.error('Login error (DataStore):', e);
+            return res.status(500).json({ error: 'Database error while logging in' });
+        }
+    }
+
+    // Local file path
     const users = loadUsers();
     const user = users[username];
-    
+
     if (!user || user.passwordHash !== hashPassword(password)) {
         return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -96,16 +284,32 @@ app.post('/api/login', (req, res) => {
     res.json({ message: 'Login successful', username, elo: user.elo });
 });
 
-app.post('/api/social-login', (req, res) => {
+app.post('/api/social-login', async (req, res) => {
     const { provider, email } = req.body;
     if (!provider || !email) return res.status(400).json({ error: 'Provider and email required' });
 
-    // Mock username generation from email (e.g., test@gmail.com -> test_Google)
+    // Mock username generation from email (e.g. test@gmail.com -> test_Google)
     const baseName = email.split('@')[0];
     const username = `${baseName}_${provider}`;
 
+    if (isCatalyst && catalystSDK) {
+        // Data Store path (permanent) - auto-register if doesn't exist
+        try {
+            let user = await dsGetUser(req, username);
+            if (!user) {
+                await dsCreateUser(req, username, hashPassword(crypto.randomBytes(16).toString('hex')), 1000);
+                return res.json({ message: 'Social login successful', username, elo: 1000 });
+            }
+            return res.json({ message: 'Social login successful', username: user.username, elo: user.elo });
+        } catch (e) {
+            console.error('Social login error (DataStore):', e);
+            return res.status(500).json({ error: 'Database error during social login' });
+        }
+    }
+
+    // Local file path
     const users = loadUsers();
-    
+
     // Auto-register if doesn't exist
     if (!users[username]) {
         users[username] = {
@@ -118,13 +322,49 @@ app.post('/api/social-login', (req, res) => {
     res.json({ message: 'Social login successful', username, elo: users[username].elo });
 });
 
-app.get('/api/my-games', (req, res) => {
+app.get('/api/my-games', async (req, res) => {
     const { username } = req.query;
     if (!username) return res.status(400).json({ error: 'Username required' });
-    
+
+    if (isCatalyst && catalystSDK) {
+        // Data Store path (permanent)
+        try {
+            const games = await dsGetGames(req, username);
+            return res.json(games);
+        } catch (e) {
+            console.error('My-games error (DataStore):', e);
+            return res.status(500).json({ error: 'Database error loading games' });
+        }
+    }
+
+    // Local file path
     const games = loadGames();
     const myGames = games.filter(g => g.white === username || g.black === username);
     res.json(myGames);
+});
+
+// Admin-only endpoint to view registered accounts:
+//   GET /api/admin/users?key=<ADMIN_KEY>
+// Configure ADMIN_KEY as an environment variable on the AppSail to activate.
+app.get('/api/admin/users', async (req, res) => {
+    const key = process.env.ADMIN_KEY;
+    if (!key || req.query.key !== key) {
+        return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    if (isCatalyst && catalystSDK) {
+        try {
+            const rows = await dsListUsers(req);
+            return res.json(rows.map(u => ({ username: u.username, elo: u.elo })));
+        } catch (e) {
+            console.error('Admin users error (DataStore):', e);
+            return res.status(500).json({ error: 'Database error listing users' });
+        }
+    }
+
+    // Local file path
+    const users = loadUsers();
+    res.json(Object.entries(users).map(([u, v]) => ({ username: u, elo: v.elo })));
 });
 
 // In-memory Database
@@ -166,6 +406,21 @@ io.on('connection', (socket) => {
     socket.on('authenticate', ({ username, token }) => {
         // In a real app we would verify a token. For this MVP, if the client emits authenticate
         // with a username, we assume they successfully hit the login API.
+        if (isCatalyst && catalystSDK) {
+            // Verify via Data Store (permanent)
+            dsGetUser({ headers: socket.zcHeaders }, username)
+                .then(user => {
+                    if (user) {
+                        players[socket.id].username = user.username;
+                        players[socket.id].elo = user.elo;
+                        players[socket.id].isAuth = true;
+                        console.log(socket.id, 'authenticated as', user.username);
+                    }
+                })
+                .catch(e => console.error('authenticate (DataStore) failed:', e));
+            return;
+        }
+
         const users = loadUsers();
         if (users[username]) {
             players[socket.id].username = username;
@@ -199,22 +454,22 @@ io.on('connection', (socket) => {
         const p = players[socket.id];
         if (p && p.roomId && activeRooms[p.roomId]) {
             let room = activeRooms[p.roomId];
-            
+
             if (!room.moves) room.moves = [];
             room.moves.push(moveData);
 
             let now = Date.now();
             let elapsed = Math.round((now - room.lastMoveTime) / 1000);
-            
+
             room.timeRemaining[room.turn] -= elapsed;
             if (room.timeRemaining[room.turn] < 0) room.timeRemaining[room.turn] = 0;
-            
+
             room.turn = room.turn === 'w' ? 'b' : 'w';
             room.lastMoveTime = now;
 
             // Broadcast to the other person in the room
             socket.to(p.roomId).emit('opponent_move', moveData);
-            
+
             // Broadcast authoritative time sync
             io.to(p.roomId).emit('time_sync', room.timeRemaining);
         }
@@ -278,32 +533,52 @@ io.on('connection', (socket) => {
                 io.to(pWhite.socket.id).emit('elo_update', { newElo: newEloW });
                 io.to(pBlack.socket.id).emit('elo_update', { newElo: newEloB });
 
-                // Persist ELO
-                const users = loadUsers();
-                let dirty = false;
-                if (pWhite.isAuth && users[pWhite.username]) {
-                    users[pWhite.username].elo = newEloW;
-                    dirty = true;
-                }
-                if (pBlack.isAuth && users[pBlack.username]) {
-                    users[pBlack.username].elo = newEloB;
-                    dirty = true;
-                }
-                if (dirty) saveUsers(users);
+                // Persist ELO + Game
+                if (isCatalyst && catalystSDK) {
+                    // Data Store path (permanent)
+                    const dsReq = { headers: socket.zcHeaders };
+                    Promise.all([
+                        pWhite.isAuth ? dsUpdateUserElo(dsReq, pWhite.username, newEloW) : Promise.resolve(false),
+                        pBlack.isAuth ? dsUpdateUserElo(dsReq, pBlack.username, newEloB) : Promise.resolve(false)
+                    ]).catch(e => console.error('ELO persistence (DataStore) failed:', e));
 
-                // Persist Game
-                const games = loadGames();
-                games.push({
-                    id: p.roomId,
-                    date: new Date().toISOString(),
-                    white: pWhite.username,
-                    black: pBlack.username,
-                    whiteElo: pWhite.elo, // updated Elo
-                    blackElo: pBlack.elo,
-                    winner: result.winner, // 'w', 'b', 'draw', or 'abandon'
-                    moves: room.moves || []
-                });
-                saveGames(games);
+                    dsSaveGame(dsReq, {
+                        id: p.roomId,
+                        date: new Date().toISOString(),
+                        white: pWhite.username,
+                        black: pBlack.username,
+                        whiteElo: newEloW,
+                        blackElo: newEloB,
+                        winner: result.winner, // 'w', 'b', 'draw', or 'abandon'
+                        moves: room.moves || []
+                    }).catch(e => console.error('Game persistence (DataStore) failed:', e));
+                } else {
+                    // Local file path
+                    const users = loadUsers();
+                    let dirty = false;
+                    if (pWhite.isAuth && users[pWhite.username]) {
+                        users[pWhite.username].elo = newEloW;
+                        dirty = true;
+                    }
+                    if (pBlack.isAuth && users[pBlack.username]) {
+                        users[pBlack.username].elo = newEloB;
+                        dirty = true;
+                    }
+                    if (dirty) saveUsers(users);
+
+                    const games = loadGames();
+                    games.push({
+                        id: p.roomId,
+                        date: new Date().toISOString(),
+                        white: pWhite.username,
+                        black: pBlack.username,
+                        whiteElo: newEloW, // updated Elo
+                        blackElo: newEloB,
+                        winner: result.winner, // 'w', 'b', 'draw', or 'abandon'
+                        moves: room.moves || []
+                    });
+                    saveGames(games);
+                }
             }
         }
 
@@ -377,5 +652,5 @@ function tryMatchmaking(timeControl) {
 
 const PORT = process.env.X_ZOHO_CATALYST_LISTEN_PORT || process.env.PORT || 3000;
 server.listen(PORT, () => {
-    console.log(`Server listening on port ${PORT}`);
+    console.log(`Server listening on port ${PORT} (storage: ${isCatalyst ? 'Catalyst Data Store' : 'JSON files'})`);
 });
